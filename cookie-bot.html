@@ -18,7 +18,7 @@ void (() => {
   if (window.ccBot) { window.ccBot.stop(); return; } // a second click stops the bot
   if (!window.Game || !Game.ready) { alert('Cookie bot: wait for the game to finish loading, then click again.'); return; }
 
-  const VERSION = 22; // bump on every script change
+  const VERSION = 23; // bump on every script change
   const FASTEST = 1e6; // "Fastest": no fixed speed, as many extra ticks as FRAME_BUDGET allows (about 700x on a 15,000-building save)
   const SPEEDS = [1, 10, 25, 50, 100, 200, 500, FASTEST];
   const FRAME_BUDGET = 16; // ms of extra ticks per 33 ms frame; past it the tab would fall behind and the game would add catch-up ticks
@@ -31,8 +31,9 @@ void (() => {
   let clickTimer = null, goldenTimer = null;
   let autobuy = true, showAds = false, showTicker = false, popWrath = true;
   let chores = true, autoAscend = false; // ascending throws the run away, so it starts off
+  const ascSamples = []; // [real ms, lifetime cookies baked, prestige] per panel refresh, for the ascension ETA
   const WRINKLER_TICKS = 4 * 3600 * Game.fps; // pop wrinklers every 4 game-hours; all ten take about one to attach
-  const SHOW = 5;
+  const SHOW = 3;
   const GRANDMA_UNLOCK = Game.SpecialGrandmaUnlock || 15;
 
   // cookies per real second: production runs SPEED x (the measured speed on Fastest), clicks run in real time
@@ -278,6 +279,10 @@ void (() => {
     #ccBotPanel .cb-wait { font-size: 18px; font-weight: bold; color: #ffd98a; }
     #ccBotPanel .cb-pay { font-size: 10px; opacity: .65; white-space: nowrap; }
     #ccBotPanel .cb-foot { font-size: 11px; opacity: .65; padding: 7px 14px 9px; border-top: 1px solid rgba(255,220,160,.12); }
+    #ccBotPanel .cb-asc { margin-top: 4px; padding-bottom: 9px; border-top: 1px solid rgba(255,220,160,.12); }
+    #ccBotPanel .cb-asc-line { display: flex; justify-content: space-between; gap: 10px; padding: 0 14px; font-size: 12px; white-space: nowrap; }
+    #ccBotPanel .cb-asc .cb-bar { margin: 5px 14px 0; }
+    #ccBotPanel .cb-eta { color: #ffd98a; font-weight: bold; }
     #ccBotPanel .cb-tlabel { width: auto; margin-left: 10px; }
     /* the Ads and Top line toggles; the news ticker flickers at high speed, and hiding it keeps its space */
     html.ccbot-noads #support, html.ccbot-noads #smallSupport { display: none !important; }
@@ -355,8 +360,18 @@ void (() => {
     const last = window.ccBotLast;
     const foot = last ? `Last bought: <b>${last.name}</b>, ${fmtTime((Date.now() - last.t) / 1000)} ago` : 'Nothing bought yet';
     rateEl.textContent = Beautify(rate(), 1) + '/s' + (SPEED > 1 ? ' · ' + Math.round(speedNow) + '×' : '');
-    const asc = `Ascend at prestige ${Beautify(ascendTarget())} · ${Beautify(prestigeNow())} if you ascend now${autoAscend ? '' : ' · by hand'}`;
-    body.innerHTML = `<div class="cb-label">Next up · ranked by wait + payback${autobuy ? '' : ' · autobuy off'}</div>${rows}<div class="cb-foot">${foot}<br>${asc}</div>`;
+    // Prestige scale, not cookies: prestige is the cube root of cookies, so a cookie bar would sit near 0 for most of a run.
+    const ascPct = Math.max(0, Math.min(100, (prestigeNow() - Game.prestige) / (ascendTarget() - Game.prestige) * 100));
+    // ETA from the cookies baked over the last 30 s of real time, shown once 10 s are in. rate() won't do:
+    // it leaves out golden cookies and click combos, and at Fastest those were about 260x the CpS income.
+    const tNow = performance.now(), baked = Game.cookiesReset + Game.cookiesEarned;
+    if (ascSamples.length && ascSamples[0][2] !== Game.prestige) ascSamples.length = 0; // a new run earns at another pace
+    ascSamples.push([tNow, baked, Game.prestige]);
+    while (tNow - ascSamples[0][0] > 30000) ascSamples.shift();
+    const span = (tNow - ascSamples[0][0]) / 1000;
+    const ascEta = span < 10 ? '…' : fmtTime(Math.max(Game.HowManyCookiesReset(ascendTarget()) - baked, 0) / ((baked - ascSamples[0][1]) / span));
+    const asc = `<div class="cb-asc"><div class="cb-label">Next ascension · prestige${autoAscend ? '' : ' · by hand'}</div><div class="cb-asc-line"><span>${Beautify(prestigeNow())} → ${Beautify(ascendTarget())}</span>${autoAscend ? `<span class="cb-eta">${Math.floor(ascPct)}% · ~${ascEta}</span></div><div class="cb-bar"><div class="cb-fill" style="width:${ascPct}%"></div></div>` : '</div>'}</div>`;
+    body.innerHTML = `<div class="cb-label">Next up · ranked by wait + payback${autobuy ? '' : ' · autobuy off'}</div>${rows}${asc}<div class="cb-foot">${foot}</div>`;
   };
 
   let lastErr = null;
@@ -404,7 +419,8 @@ void (() => {
     }
   };
 
-  const closeAch = () => { for (const n of [...Game.Notes]) if (/achievement/i.test(n.title)) Game.CloseNote(n.id); };
+  // Notes carry no timer unless the game's "fast notes" option is on, so egg, present and season notes piled up.
+  const closeNotes = () => { if (Game.Notes.length) Game.CloseNotes(); };
   const popShimmers = () => { for (const s of Game.shimmers) if (s.type !== 'golden' || !s.wrath || popWrath) s.pop(); };
   // Wrinklers pay only when popped. The payout goes through Game.Earn, so bank and lifetime rise together.
   let popAt = Game.T + WRINKLER_TICKS;
@@ -455,7 +471,7 @@ void (() => {
       }
     }, 1000 / Game.fps),
     setInterval(pick, 500),
-    setInterval(closeAch, 1000),
+    setInterval(closeNotes, 1000),
     setInterval(popWrinklers, 1000),
     ...[doChores, ascendTick].map(f => setInterval(() => {
       try { f(); } catch (e) { if (e.message !== lastErr) { lastErr = e.message; console.warn('ccBot error:', e.message); } }
