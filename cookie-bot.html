@@ -18,7 +18,7 @@ void (() => {
   if (window.ccBot) { window.ccBot.stop(); return; } // a second click stops the bot
   if (!window.Game || !Game.ready) { alert('Cookie bot: wait for the game to finish loading, then click again.'); return; }
 
-  const VERSION = 17; // bump on every script change
+  const VERSION = 18; // bump on every script change
   const FASTEST = 1e6; // "Fastest": no fixed speed, as many extra ticks as FRAME_BUDGET allows (about 700x on a 15,000-building save)
   const SPEEDS = [1, 10, 25, 50, 100, 200, 500, FASTEST];
   const FRAME_BUDGET = 16; // ms of extra ticks per 33 ms frame; past it the tab would fall behind and the game would add catch-up ticks
@@ -30,6 +30,7 @@ void (() => {
   let CLICK_RATE = 0; // autoclicker clicks per second, 0 = off; set from the panel
   let clickTimer = null, goldenTimer = null;
   let autobuy = true, showAds = false, showTicker = false, popWrath = true;
+  let chores = true, autoAscend = false; // ascending throws the run away, so it starts off
   const WRINKLER_TICKS = 4 * 3600 * Game.fps; // pop wrinklers every 4 game-hours; all ten take about one to attach
   const SHOW = 5;
   const GRANDMA_UNLOCK = Game.SpecialGrandmaUnlock || 15;
@@ -106,6 +107,108 @@ void (() => {
   };
   const fmtPct = p => (p >= 10 ? p.toFixed(0) : p >= 1 ? p.toFixed(1) : p.toFixed(2)) + '%';
 
+  // Ascension. Rows are the Cookie Clicker Wiki's Ascension guide (cookieclicker.wiki.gg/wiki/Ascension_guide,
+  // edited 2026-06-27): [prestige level to ascend at, the heavenly upgrades it buys there], spelled as in main.js.
+  const ASCEND_TABLE = [
+    [365, 'Legacy|Heavenly cookies|How to bake your dragon|Box of brand biscuits|Tin of british tea biscuits|Box of macarons|Heavenly luck|Permanent upgrade slot I|Heralds'],
+    [2550, 'Season switcher|Golden switch|Tin of butter cookies|Starter kit'],
+    [14851, 'Kitten angels|Dominions|Virtues|Archangels|Angels|Twin Gates of Transcendence|Persistent memory'],
+    [77068, 'Halo gloves|Lasting fortune|Lucky digit|Starter kitchen|Classic dairy selection|Basic wallpaper assortment'],
+    [204844, 'Residual luck|Permanent upgrade slot II|Decisive fate'],
+    [1029863, 'Synergies Vol. I|Satan|Abaddon|Mammon|Belphegor|Divine bakeries|Divine sales|Divine discount'],
+    [3598774, 'Synergies Vol. II|Beelzebub|Seraphim|Asmodeus|Cherubim|Lucky number'],
+    [36498774, 'Unshackled cursors|Unshackled flavor|Label printer|Genius accounting|Inspired checklist'],
+    [246765434, 'Starlove|Starsnow|Starspawn|Startrade|Starterror|Wrinkly cookies|Elder spice|Sacrilegious corruption|Unholy bait|Permanent upgrade slot III|Five-finger discount|Golden cookie alert sound|Wrapping paper|Distilled essence of redoubled luck|Lucky payout|Stevia Caelestis|Fanciful dairy selection|Distinguished wallpaper assortment'],
+    [1846765434, 'Sugar crystal cookies|Sugar baking|Permanent upgrade slot IV'],
+    [8685626152, 'Unshackled grandmas|Unshackled berrylium|Sugar aging process|Sugar craving|Diabetica Daemonicus|Aura gloves|Keepsakes|Eye of the wrinkler|Chimera|Lucifer|God'],
+    [43685626136, 'Cat ladies|Kitten wages|Reinforced membrane|Shimmering veil|Sucralosia Inutilis'],
+    [271463403912, 'Fortune cookies|Permanent upgrade slot V|Pet the dragon'],
+    [1651023355059, "Box of pastries|Box of maybe cookies|Box of not cookies|Unshackled chalcedhoney|Unshackled blueberrylium|Cosmic beginner's luck"],
+    [11460510624378, 'Unshackled sugarmuck|Unshackled buttergold|Luminous gloves|Milkhelp&reg; lactose intolerance relief tablets|Delicate touch|Sound test'],
+    [51252035344059, 'Unshackled jetmint|Unshackled farms|Unshackled mines|Unshackled factories|Unshackled banks|Unshackled temples'],
+    [254057521359217, 'Unshackled hazelrald|Unshackled cherrysilver'],
+    [1231651631700989, 'Unshackled mooncandy|Unshackled astrofudge|Steadfast murmur'],
+    [4.73533182639029e15, 'Unshackled alabascream|Unshackled iridyum'],
+    [1.88743832654635e16, 'Unshackled glucosmium|Unshackled wizard towers|Unshackled shipments|Unshackled alchemy labs|Unshackled portals|Unshackled time machines|Unshackled antimatter condensers|Unshackled prisms|Unshackled chancemakers|Unshackled fractal engines'],
+    [3.16468184996476e16, 'Unshackled glimmeringue|Unshackled javascript consoles'],
+    [5.42381950646476e16, 'Unshackled idleverses|Unshackled cortex bakers'],
+    [7.49381950646476e16, 'Unshackled You|Glittering edge'],
+  ].map(([at, names]) => ({ at, ups: names.split('|').map(n => Game.Upgrades[n] || console.warn('ccBot: no heavenly upgrade named', n)).filter(Boolean) }));
+  const prestigeNow = () => Math.floor(Game.HowMuchPrestige(Game.cookiesReset + Game.cookiesEarned)); // the level an ascension would give
+  // The next row above the banked level; past the table the guide says to double prestige each time.
+  const ascendTarget = () => (ASCEND_TABLE.find(r => r.at > Game.prestige) || { at: Game.prestige * 2 }).at;
+  const ascending = () => Game.OnAscend || Game.AscendTimer > 0 || Game.ReincarnateTimer > 0;
+  // Walk the table in order until a pass buys nothing, since a row can list a child before its parent.
+  // buy() doesn't check parents; canBePurchased, set by the game's tree builder, does (and hides the Lucky upgrades).
+  const buyHeavenly = () => {
+    let n = 0;
+    for (let again = true; again;) {
+      again = false;
+      for (const r of ASCEND_TABLE) for (const u of r.ups) if (!u.bought && u.canBePurchased && Game.heavenlyChips >= u.getPrice() && u.buy()) { n++; again = true; }
+    }
+    return n;
+  };
+  // Permanent slots get the highest kittens owned, best in slot I. The filter is the game's own slot picker's.
+  const fillSlots = () => {
+    const kittens = Object.values(Game.Upgrades)
+      .filter(u => u.kitten && u.bought && u.unlocked && !u.noPerm && (u.pool === '' || u.pool === 'cookie'))
+      .sort((a, b) => b.basePrice - a.basePrice);
+    ['I', 'II', 'III', 'IV', 'V'].forEach((r, i) => {
+      if (Game.Upgrades['Permanent upgrade slot ' + r].bought && kittens.length) Game.permanentUpgrades[i] = kittens.shift().id;
+    });
+  };
+  const ascendTick = () => {
+    if (!autoAscend || Game.AscendTimer > 0 || Game.ReincarnateTimer > 0) return;
+    if (Game.OnAscend) {
+      const n = buyHeavenly();
+      fillSlots(); // after buying, so a slot bought this time is filled too
+      window.ccBotLast = { name: `ascension to prestige ${Beautify(Game.prestige)}, ${n} heavenly upgrade${n === 1 ? '' : 's'}`, t: Date.now() };
+      console.log('ccBot: ascended, prestige', Game.prestige, 'heavenly upgrades bought', n, 'chips left', Game.heavenlyChips);
+      Game.Reincarnate(1);
+    } else if (prestigeNow() >= ascendTarget()) { Game.CollectWrinklers(); Game.Ascend(1); }
+  };
+
+  // Chores: an ascension resets the dragon, Santa and the season.
+  let auraDue = false;
+  const dragonReady = () => {
+    const L = Game.dragonLevel, last = Game.dragonLevels.length - 1;
+    if (L >= last || !Game.dragonLevels[L].cost()) return false;
+    if (L < 5) return true; // the egg and the first aura cost cookies
+    // later steps sacrifice 100 of one building, then 50 and 200 of every building; wait for 100 spare
+    const need = L === last - 1 ? 200 : L === last - 2 ? 50 : 100;
+    return (L < last - 2 ? [Game.ObjectsById[L - 5]] : Game.ObjectsById).every(o => o.amount >= need + 100);
+  };
+  // The known aura that raises the rate most; the other slot's aura can't be used twice.
+  const bestAura = (key, taken) => {
+    const cur = Game[key]; let best = cur, top = 0;
+    for (const a of Object.keys(Game.dragonAuras).map(Number)) {
+      if (!a || a === taken || Game.dragonLevel < a + 4) continue;
+      const g = gainOf(() => { Game[key] = a; }, () => { Game[key] = cur; });
+      if (g > top) { top = g; best = a; }
+    }
+    return best;
+  };
+  const setAura = (key, a) => {
+    if (Game[key] === a) return;
+    const top = Game.ObjectsById.filter(o => o.amount > 0).pop();
+    if (top) top.sacrifice(1); // the game's own price for a switch
+    Game[key] = a; Game.recalculateGains = 1;
+  };
+  const doChores = () => {
+    if (!chores || ascending()) return;
+    let menu = false; // both level-ups open the game's dragon/Santa popup
+    if (Game.Has('A crumbly egg')) for (let i = 0; i < 30 && dragonReady(); i++) { Game.UpgradeDragon(); auraDue = menu = true; }
+    if (auraDue && !Game.shimmers.length) { // Dragon's Fortune pays per golden cookie on screen, so measure with none
+      setAura('dragonAura', bestAura('dragonAura', Game.dragonAura2));
+      if (Game.dragonLevel >= 27) setAura('dragonAura2', bestAura('dragonAura2', Game.dragonAura));
+      auraDue = false;
+    }
+    const festive = Game.Upgrades['Festive biscuit'];
+    if (Game.Has('Season switcher') && Game.season !== 'christmas' && festive.unlocked && festive.getPrice() < CHEAP * Game.cookies) festive.buy();
+    if (Game.Has('A festive hat')) for (let lv = -1; Game.santaLevel < 14 && Game.santaLevel !== lv;) { lv = Game.santaLevel; Game.UpgradeSanta(); if (Game.santaLevel !== lv) menu = true; }
+    if (menu) Game.ToggleSpecialMenu(0);
+  };
+
   const css = document.createElement('style');
   css.id = 'ccBotStyle';
   css.textContent = `
@@ -173,7 +276,9 @@ void (() => {
       <div class="cb-line"><span class="cb-ctrl-label">Autobuy</span>${onOff('autobuy', 'Buy the #1 pick when affordable')}
         <span class="cb-ctrl-label cb-tlabel">Ads</span>${onOff('ads', 'Show the ad slots')}
         <span class="cb-ctrl-label cb-tlabel">Top line</span>${onOff('ticker', 'Show the news ticker')}</div>
-      <div class="cb-line"><span class="cb-ctrl-label">Wrath</span>${onOff('wrath', 'Pop wrath cookies too; needs the golden cookie toggle on')}</div>
+      <div class="cb-line"><span class="cb-ctrl-label">Wrath</span>${onOff('wrath', 'Pop wrath cookies too; needs the golden cookie toggle on')}
+        <span class="cb-ctrl-label cb-tlabel">Chores</span>${onOff('chores', 'Train the dragon and pick its auras, level Santa, keep Christmas on')}
+        <span class="cb-ctrl-label cb-tlabel">Ascend</span>${onOff('ascend', 'Ascend at the wiki table\'s prestige levels, buy its heavenly upgrades, reincarnate')}</div>
     </div>
     <div class="cb-body"></div>`;
   document.body.appendChild(panel);
@@ -226,7 +331,8 @@ void (() => {
     const last = window.ccBotLast;
     const foot = last ? `Last bought: <b>${last.name}</b>, ${fmtTime((Date.now() - last.t) / 1000)} ago` : 'Nothing bought yet';
     rateEl.textContent = Beautify(rate(), 1) + '/s' + (SPEED > 1 ? ' · ' + Math.round(speedNow) + '×' : '');
-    body.innerHTML = `<div class="cb-label">Next up · ranked by wait + payback${autobuy ? '' : ' · autobuy off'}</div>${rows}<div class="cb-foot">${foot}</div>`;
+    const asc = `Ascend at prestige ${Beautify(ascendTarget())} · ${Beautify(prestigeNow())} if you ascend now${autoAscend ? '' : ' · by hand'}`;
+    body.innerHTML = `<div class="cb-label">Next up · ranked by wait + payback${autobuy ? '' : ' · autobuy off'}</div>${rows}<div class="cb-foot">${foot}<br>${asc}</div>`;
   };
 
   let lastErr = null;
@@ -251,6 +357,7 @@ void (() => {
   };
   const pick = () => {
     try {
+      if (ascending()) return; // the bank is already forfeit on the ascension screen
       const now = performance.now(); // Game.T counts every tick, the game's own and the extra ones
       speedNow = Math.max(0, (Game.T - lastT) / Game.fps / ((now - lastNow) / 1000)); lastT = Game.T; lastNow = now;
       let ranked = rank();
@@ -299,6 +406,8 @@ void (() => {
     golden: [() => !!goldenTimer, on => { clearInterval(goldenTimer); goldenTimer = on ? setInterval(popShimmers, 300) : null; }],
     wrath: [() => popWrath, on => { popWrath = on; }],
     autobuy: [() => autobuy, on => { autobuy = on; }],
+    chores: [() => chores, on => { chores = on; }],
+    ascend: [() => autoAscend, on => { autoAscend = on; }],
     ads: [() => showAds, on => { showAds = on; document.documentElement.classList.toggle('ccbot-noads', !on); }],
     ticker: [() => showTicker, on => { showTicker = on; document.documentElement.classList.toggle('ccbot-noticker', !on); }],
   };
@@ -324,6 +433,9 @@ void (() => {
     setInterval(pick, 500),
     setInterval(closeAch, 1000),
     setInterval(popWrinklers, 1000),
+    ...[doChores, ascendTick].map(f => setInterval(() => {
+      try { f(); } catch (e) { if (e.message !== lastErr) { lastErr = e.message; console.warn('ccBot error:', e.message); } }
+    }, 1000)),
   ];
   const stop = () => {
     timers.forEach(clearInterval); clearInterval(clickTimer); clearInterval(goldenTimer);
@@ -334,7 +446,7 @@ void (() => {
   panel.querySelector('.cb-stop').addEventListener('click', stop);
   window.ccBot = {
     version: VERSION, get speed() { return SPEED; }, get actualSpeed() { return speedNow; }, get clicks() { return CLICK_RATE; }, isOn,
-    setSpeed, setClicks, setToggle, candidates, upcoming, stop,
+    setSpeed, setClicks, setToggle, candidates, upcoming, prestigeNow, ascendTarget, stop,
   };
   toggles.golden[1](true); toggles.ads[1](false); toggles.ticker[1](false);
   syncControls();
