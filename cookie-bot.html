@@ -18,7 +18,7 @@ void (() => {
   if (window.ccBot) { window.ccBot.stop(); return; } // a second click stops the bot
   if (!window.Game || !Game.ready) { alert('Cookie bot: wait for the game to finish loading, then click again.'); return; }
 
-  const VERSION = 21; // bump on every script change
+  const VERSION = 22; // bump on every script change
   const FASTEST = 1e6; // "Fastest": no fixed speed, as many extra ticks as FRAME_BUDGET allows (about 700x on a 15,000-building save)
   const SPEEDS = [1, 10, 25, 50, 100, 200, 500, FASTEST];
   const FRAME_BUDGET = 16; // ms of extra ticks per 33 ms frame; past it the tab would fall behind and the game would add catch-up ticks
@@ -206,9 +206,14 @@ void (() => {
     ['halloween', () => Game.elderWrath > 0, () => owned(Game.halloweenDrops)],
     ['easter', () => true, () => owned(Game.eggDrops)],
   ];
-  const wantedSeason = () => (SEASONS.find(([, ready, done]) => ready() && !done()) || SEASONS[1])[0];
+  const wantedSeason = () => SEASONS.find(([, ready, done]) => ready() && !done()); // undefined once every stop is done
+  const REINDEER_SWITCHES = 17; // a season of reindeer repays about this many switches of a run, each 1.5x dearer
+  // With the Fortune cookies upgrade the ticker sometimes shows a fortune, which pays only if clicked
+  // before the line changes, 10 game-seconds later. The click works with the ticker hidden.
+  const clickFortune = () => { if (Game.TickerEffect && Game.TickerEffect.type === 'fortune') Game.tickerL.click(); };
   const doChores = () => {
     if (!chores || ascending()) return;
+    clickFortune();
     const tab = Game.specialTab; // '' while the game's dragon/Santa popup is closed
     let menu = false; // both level-ups open that popup, with no tab selected if it was closed
     if (Game.Has('A crumbly egg')) for (let i = 0; i < 30 && dragonReady(); i++) { Game.UpgradeDragon(); auraDue = menu = true; }
@@ -219,8 +224,10 @@ void (() => {
       if (Game.dragonLevel >= 27) setAura('dragonAura2', GUTS);
       auraDue = false;
     }
-    const want = wantedSeason(), biscuit = Game.seasons[want].triggerUpgrade;
-    if (Game.Has('Season switcher') && Game.season !== want && biscuit.unlocked && biscuit.getPrice() < CHEAP * Game.cookies) biscuit.buy();
+    // A stop with upgrades left is bought as soon as the bank covers it; Christmas for reindeer alone only while it repays.
+    const stop = wantedSeason(), want = stop ? stop[0] : 'christmas', biscuit = Game.seasons[want].triggerUpgrade;
+    if (Game.Has('Season switcher') && Game.season !== want && biscuit.unlocked && biscuit.getPrice() <= Game.cookies
+      && (stop || Game.seasonUses < REINDEER_SWITCHES)) biscuit.buy();
     if (Game.Has('A festive hat')) for (let lv = -1; Game.santaLevel < 14 && Game.santaLevel !== lv;) { lv = Game.santaLevel; Game.UpgradeSanta(); if (Game.santaLevel !== lv) menu = true; }
     // ToggleSpecialMenu(0) only closes a popup that has a tab; one opened by hand stays, redrawn at the new level
     if (menu && !tab) { const p = document.getElementById('specialPopup'); p.className = 'framed prompt offScreen'; p.innerHTML = ''; }
@@ -294,7 +301,7 @@ void (() => {
         <span class="cb-ctrl-label cb-tlabel">Ads</span>${onOff('ads', 'Show the ad slots')}
         <span class="cb-ctrl-label cb-tlabel">Top line</span>${onOff('ticker', 'Show the news ticker')}</div>
       <div class="cb-line"><span class="cb-ctrl-label">Wrath</span>${onOff('wrath', 'Pop wrath cookies too; needs the golden cookie toggle on')}
-        <span class="cb-ctrl-label cb-tlabel">Chores</span>${onOff('chores', 'Train the dragon and pick its auras, level Santa, rotate the seasons and end on Christmas')}
+        <span class="cb-ctrl-label cb-tlabel">Chores</span>${onOff('chores', 'Train the dragon and pick its auras, level Santa, rotate the seasons and end on Christmas, click fortunes')}
         <span class="cb-ctrl-label cb-tlabel">Ascend</span>${onOff('ascend', 'Ascend at the wiki table\'s prestige levels, buy its heavenly upgrades, reincarnate')}</div>
     </div>
     <div class="cb-body"></div>`;
@@ -444,7 +451,7 @@ void (() => {
       const t0 = performance.now();
       for (let i = 1; i < SPEED; i++) {
         Game.Logic();
-        if (i % POP_EVERY === 0) { if (goldenTimer) popShimmers(); if (performance.now() - t0 > FRAME_BUDGET) break; }
+        if (i % POP_EVERY === 0) { if (goldenTimer) popShimmers(); if (chores) clickFortune(); if (performance.now() - t0 > FRAME_BUDGET) break; }
       }
     }, 1000 / Game.fps),
     setInterval(pick, 500),
