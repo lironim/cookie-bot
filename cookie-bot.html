@@ -1,0 +1,289 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Cookie bot</title>
+<style>
+  body { font: 16px/1.6 Georgia, serif; max-width: 38em; margin: 3em auto; padding: 0 1em; color: #2a180a; background: #fbf6ee; }
+  a.bm { display: inline-block; padding: .4em 1.1em; background: #f0b45a; color: #2a180a; border-radius: 8px; font-weight: bold; text-decoration: none; cursor: grab; }
+  kbd { font: 13px monospace; background: #eee3d0; border-radius: 4px; padding: 1px 5px; }
+</style>
+<h1>Cookie bot</h1>
+<p>1. Drag this button to your bookmarks bar (<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>B</kbd> shows the bar):
+  <a class="bm" id="bm">Cookie bot</a></p>
+<p>2. Open <a href="https://orteil.dashnet.org/cookieclicker/">Cookie Clicker</a>, wait for the game to load, then click the bookmark.</p>
+<p>Click the bookmark again, or the panel's Stop button, to stop. A page reload also stops it.</p>
+
+<!-- The bot. The link above is built from this block, so this is the only copy to edit. -->
+<script type="text/plain" id="ccbot">
+void (() => {
+  if (window.ccBot) { window.ccBot.stop(); return; } // a second click stops the bot
+  if (!window.Game || !Game.ready) { alert('Cookie bot: wait for the game to finish loading, then click again.'); return; }
+
+  const VERSION = 14; // bump on every script change
+  const SPEEDS = [1, 2, 5, 10, 25, 50, 100];
+  const CLICK_RATES = [5, 10, 15, 20, 30, 40, 50]; // the game drops clicks under 20 ms apart; 50/s measured 41.6
+  const CHEAP = 0.01; // everything priced under this share of the bank gets bought, whatever its rank
+  let SPEED = 1; // game runs SPEED x: SPEED-1 extra Game.Logic() ticks per frame; set from the panel
+  let CLICK_RATE = 0; // autoclicker clicks per second, 0 = off; set from the panel
+  let clickTimer = null, goldenTimer = null;
+  let autobuy = true, showAds = false, showTicker = false;
+  const SHOW = 5;
+  const GRANDMA_UNLOCK = Game.SpecialGrandmaUnlock || 15;
+
+  // cookies per real second: production runs SPEED x, clicks run in real time
+  const rate = () => SPEED * Game.cookiesPs + CLICK_RATE * Game.mouseCps();
+  const gainOf = (apply, revert) => {
+    const before = rate();
+    apply(); Game.CalculateGains();
+    const after = rate();
+    revert(); Game.CalculateGains();
+    return after - before;
+  };
+  // Pretend-own upgrades, restoring their exact prior flag (never force bought=0).
+  const withUpgrades = (ups, extra = () => {}, undo = () => {}) => {
+    let saved;
+    return gainOf(() => { saved = ups.map(u => u.bought); ups.forEach(u => u.bought = 1); extra(); }, () => { ups.forEach((u, i) => u.bought = saved[i]); undo(); });
+  };
+
+  const upcoming = o => {
+    const list = [];
+    for (const u of Object.values(Game.UpgradesById)) {
+      if (u.unlocked || u.bought || typeof u.tier !== 'number') continue;
+      let need = null;
+      if (o.name === 'Cursor' && / fingers$/.test(u.name)) need = Game.Tiers[u.tier - 1]?.unlock;
+      else if (u.buildingTie1 === o && !u.buildingTie2) need = Game.Tiers[u.tier]?.unlock;
+      else if (u.buildingTie === o && !u.buildingTie1 && /grandmas$/i.test(u.name)) need = GRANDMA_UNLOCK;
+      if (need > o.amount) list.push({ u, need });
+    }
+    if (!list.length) return null;
+    const at = Math.min(...list.map(x => x.need));
+    return { ups: list.filter(x => x.need === at).map(x => x.u), at, k: at - o.amount };
+  };
+
+  const candidates = () => {
+    const r = Math.max(rate(), 1);
+    const score = (price, gain) => {
+      const wait = Math.max(price - Game.cookies, 0) / r;
+      const payback = gain > 0 ? price / gain : Infinity;
+      return { wait, payback, score: wait + payback };
+    };
+    const out = [];
+    for (const o of Game.ObjectsById) {
+      if (o.locked) continue;
+      const gain = gainOf(() => o.amount++, () => o.amount--);
+      // buy() returns a check that the purchase stuck
+      const c = { kind: 'building', name: o.dname || o.name, icon: [o.iconColumn, 0], price: o.price, gain, buy: () => { const before = o.amount; o.buy(1); return () => o.amount > before; }, ...score(o.price, gain) };
+      const nx = upcoming(o);
+      if (nx) {
+        const bPrice = o.getSumPrice(nx.k) + nx.ups.reduce((s, u) => s + u.getPrice(), 0);
+        const bGain = withUpgrades(nx.ups, () => o.amount += nx.k, () => o.amount -= nx.k);
+        const b = score(bPrice, bGain);
+        if (b.score < c.score) { c.score = b.score; c.payback = b.payback; c.via = nx; }
+      }
+      out.push(c);
+    }
+    for (const u of Game.UpgradesInStore) {
+      if (u.bought || u.pool === 'toggle' || u.pool === 'tech') continue;
+      const price = u.getPrice();
+      const gain = withUpgrades([u]);
+      out.push({ kind: 'upgrade', name: u.dname || u.name, icon: u.icon, price, gain, buy: () => { u.buy(true); return () => !!u.bought; }, ...score(price, gain) });
+    }
+    for (const c of out) c.pct = c.gain / r * 100;
+    return out;
+  };
+
+  const fmtTime = s => {
+    if (!isFinite(s)) return '∞';
+    s = Math.round(s);
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm ' + String(s % 60).padStart(2, '0') + 's';
+    return Math.floor(s / 3600) + 'h ' + String(Math.floor(s % 3600 / 60)).padStart(2, '0') + 'm';
+  };
+  const fmtPct = p => (p >= 10 ? p.toFixed(0) : p >= 1 ? p.toFixed(1) : p.toFixed(2)) + '%';
+
+  const css = document.createElement('style');
+  css.id = 'ccBotStyle';
+  css.textContent = `
+    #ccBotPanel { position: fixed; left: 16px; bottom: 16px; width: 400px; z-index: 1000000; pointer-events: none;
+      font-family: Merriweather, Georgia, serif; color: #f3e6d0; border-radius: 12px; overflow: hidden;
+      background: linear-gradient(180deg, rgba(48,30,16,.94), rgba(26,15,7,.94)); border: 1px solid #7a5532;
+      box-shadow: 0 8px 28px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,220,160,.12); }
+    #ccBotPanel .cb-head { display: flex; align-items: center; gap: 10px; padding: 9px 14px 7px;
+      border-bottom: 1px solid rgba(255,220,160,.12); }
+    #ccBotPanel .cb-title { font-size: 15px; font-weight: bold; letter-spacing: .5px; color: #ffd98a; }
+    #ccBotPanel .cb-rate { font-size: 12px; opacity: .8; margin-left: auto; }
+    #ccBotPanel .cb-stop { pointer-events: auto; font: inherit; font-size: 11px; color: #f3e6d0; background: transparent;
+      border: 1px solid #7a5532; border-radius: 6px; padding: 1px 8px; cursor: pointer; }
+    #ccBotPanel .cb-stop:hover { background: #8a3a2a; }
+    #ccBotPanel .cb-ctrl { padding: 5px 14px; font-size: 11px; pointer-events: auto; border-bottom: 1px solid rgba(255,220,160,.12); }
+    #ccBotPanel .cb-line { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+    #ccBotPanel .cb-ctrl-label { width: 66px; font-size: 10px; text-transform: uppercase; letter-spacing: 1.5px; opacity: .55; }
+    #ccBotPanel .cb-gold { flex: none; width: 48px; height: 48px; zoom: .4; margin-left: auto; background-image: url(img/icons.png); }
+    #ccBotPanel .cb-seg { display: flex; border: 1px solid #7a5532; border-radius: 6px; overflow: hidden; }
+    #ccBotPanel .cb-ctrl button { font: inherit; color: #f3e6d0; background: transparent; border: 0; padding: 2px 6px; cursor: pointer; }
+    #ccBotPanel .cb-seg button + button { border-left: 1px solid #7a5532; }
+    #ccBotPanel .cb-seg button.on { background: #f0b45a; color: #2a180a; font-weight: bold; }
+    #ccBotPanel .cb-ctrl button:hover { filter: brightness(1.25); }
+    #ccBotPanel .cb-label { font-size: 10px; text-transform: uppercase; letter-spacing: 1.5px; opacity: .55; padding: 8px 14px 2px; }
+    #ccBotPanel .cb-row { display: flex; align-items: center; gap: 10px; padding: 5px 14px; border-left: 3px solid transparent; }
+    #ccBotPanel .cb-first { background: rgba(255,200,120,.08); border-left-color: #f0b45a; padding-top: 8px; padding-bottom: 8px; }
+    #ccBotPanel .cb-rest { opacity: .8; }
+    #ccBotPanel .cb-rank { width: 14px; font-size: 13px; opacity: .6; text-align: center; }
+    #ccBotPanel .cb-icon { flex: none; width: 48px; height: 48px; zoom: .75; background-image: url(img/icons.png); }
+    #ccBotPanel .cb-rest .cb-icon { zoom: .6; }
+    #ccBotPanel .cb-main { flex: 1; min-width: 0; }
+    #ccBotPanel .cb-name { font-size: 13px; font-weight: bold; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #ccBotPanel .cb-rest .cb-name { font-size: 12px; }
+    #ccBotPanel .cb-kind { font-size: 9px; font-weight: normal; text-transform: uppercase; letter-spacing: 1px; margin-left: 6px;
+      padding: 1px 5px; border-radius: 4px; background: rgba(255,255,255,.1); vertical-align: 1px; }
+    #ccBotPanel .cb-kind.upgrade { background: rgba(140,180,255,.18); color: #cfe0ff; }
+    #ccBotPanel .cb-sub { font-size: 11px; opacity: .7; margin-top: 2px; }
+    #ccBotPanel .cb-via { font-size: 10px; color: #cfe0ff; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    #ccBotPanel .cb-pct { color: #9fe0a0; font-weight: bold; }
+    #ccBotPanel .cb-bar { height: 4px; border-radius: 2px; background: rgba(255,255,255,.1); margin-top: 5px; overflow: hidden; }
+    #ccBotPanel .cb-fill { height: 100%; background: linear-gradient(90deg, #f0b45a, #ffe08a); transition: width .4s; }
+    #ccBotPanel .cb-score { text-align: right; flex: none; }
+    #ccBotPanel .cb-wait { font-size: 18px; font-weight: bold; color: #ffd98a; }
+    #ccBotPanel .cb-pay { font-size: 10px; opacity: .65; white-space: nowrap; }
+    #ccBotPanel .cb-foot { font-size: 11px; opacity: .65; padding: 7px 14px 9px; border-top: 1px solid rgba(255,220,160,.12); }
+    #ccBotPanel .cb-tlabel { width: auto; margin-left: 10px; }
+    /* the Ads and Top line toggles; the news ticker flickers at high speed, and hiding it keeps its space */
+    html.ccbot-noads #support, html.ccbot-noads #smallSupport { display: none !important; }
+    html.ccbot-noticker #commentsText1, html.ccbot-noticker #commentsText2 { visibility: hidden !important; }
+  `;
+  document.head.appendChild(css);
+  const onOff = (key, title) => `<div class="cb-seg" title="${title}">${['Off', 'On'].map((t, i) => `<button data-toggle="${key}" data-v="${i}">${t}</button>`).join('')}</div>`;
+  const panel = document.createElement('div');
+  panel.id = 'ccBotPanel';
+  // the head and controls are built once and never re-rendered, so a click can't land on a replaced button
+  panel.innerHTML = `<div class="cb-head"><span class="cb-title">Cookie bot</span><span class="cb-rate"></span>
+      <button class="cb-stop" title="Stop the bot">Stop</button></div>
+    <div class="cb-ctrl">
+      <div class="cb-line"><span class="cb-ctrl-label">Speed</span>
+        <div class="cb-seg">${SPEEDS.map(s => `<button data-speed="${s}">${s}×</button>`).join('')}</div></div>
+      <div class="cb-line"><span class="cb-ctrl-label">Clicks/s</span>
+        <div class="cb-seg">${[0, ...CLICK_RATES].map(r => `<button data-clicks="${r}">${r || 'Off'}</button>`).join('')}</div>
+        <span class="cb-gold" title="Pop golden cookies and reindeer" style="${writeIcon([10, 14])}"></span>
+        ${onOff('golden', 'Pop golden cookies and reindeer')}</div>
+      <div class="cb-line"><span class="cb-ctrl-label">Autobuy</span>${onOff('autobuy', 'Buy the #1 pick when affordable')}
+        <span class="cb-ctrl-label cb-tlabel">Ads</span>${onOff('ads', 'Show the ad slots')}
+        <span class="cb-ctrl-label cb-tlabel">Top line</span>${onOff('ticker', 'Show the news ticker')}</div>
+    </div>
+    <div class="cb-body"></div>`;
+  document.body.appendChild(panel);
+  const rateEl = panel.querySelector('.cb-rate'), ctrl = panel.querySelector('.cb-ctrl'), body = panel.querySelector('.cb-body');
+
+  const render = ranked => {
+    const rows = ranked.slice(0, SHOW).map((c, i) => {
+      const first = i === 0;
+      const pct = Math.min(100, Game.cookies / c.price * 100);
+      const via = c.via ? `<div class="cb-via">→ ${c.via.ups.map(u => u.dname || u.name).join(', ')} at ${c.via.at} (${c.via.k} more)</div>` : '';
+      return `<div class="cb-row ${first ? 'cb-first' : 'cb-rest'}">
+        <div class="cb-rank">${i + 1}</div>
+        <div class="cb-icon" style="${writeIcon(c.icon)}"></div>
+        <div class="cb-main">
+          <div class="cb-name">${c.name}<span class="cb-kind ${c.kind}">${c.kind}</span></div>
+          <div class="cb-sub">${Beautify(c.price)} cookies · <span class="cb-pct">+${fmtPct(c.pct)} cps</span></div>
+          ${via}
+          ${first ? `<div class="cb-bar"><div class="cb-fill" style="width:${pct}%"></div></div>` : ''}
+        </div>
+        ${first ? `<div class="cb-score">
+          <div class="cb-wait">${c.wait < 0.5 ? 'now' : fmtTime(c.wait)}</div>
+          <div class="cb-pay">payback ${fmtTime(c.payback)}</div>
+        </div>` : ''}
+      </div>`;
+    }).join('');
+    const last = window.ccBotLast;
+    const foot = last ? `Last bought: <b>${last.name}</b>, ${fmtTime((Date.now() - last.t) / 1000)} ago` : 'Nothing bought yet';
+    rateEl.textContent = Beautify(rate(), 1) + '/s';
+    body.innerHTML = `<div class="cb-label">Next up · ranked by wait + payback${autobuy ? '' : ' · autobuy off'}</div>${rows}<div class="cb-foot">${foot}</div>`;
+  };
+
+  let lastErr = null;
+  const rank = () => candidates().filter(c => isFinite(c.score)).sort((a, b) => a.score - b.score);
+  // Buy everything priced under CHEAP of the bank, repeating until nothing is (each building buy raises its price 15%).
+  const buyCheap = () => {
+    let n = 0;
+    for (let again = true; again && n < 500;) {
+      again = false;
+      for (const u of Game.UpgradesInStore) if (!u.bought && u.pool !== 'toggle' && u.pool !== 'tech' && u.getPrice() < CHEAP * Game.cookies) { u.buy(true); if (u.bought) { n++; again = true; } }
+      for (const o of Game.ObjectsById) if (!o.locked && o.price < CHEAP * Game.cookies) { const had = o.amount; o.buy(1); if (o.amount > had) { n++; again = true; } }
+    }
+    return n;
+  };
+  const pick = () => {
+    try {
+      let ranked = rank();
+      if (autobuy) {
+        const best = ranked[0];
+        const bought = best && Game.cookies >= best.price ? best
+          : candidates().find(c => c.kind === 'upgrade' && c.gain <= 0 && c.price < 60 * rate() && Game.cookies >= c.price) || null;
+        if (bought) {
+          const stuck = bought.buy();
+          window.ccBotLast = { name: bought.name, t: Date.now() };
+          setTimeout(() => { if (!stuck()) console.warn('ccBot: not owned 2s after buying', bought.name); }, 2000);
+        }
+        const n = buyCheap();
+        if (n) window.ccBotLast = { name: `${n} item${n > 1 ? 's' : ''} under 1% of the bank`, t: Date.now() };
+        if (bought || n) ranked = rank();
+      }
+      render(ranked);
+    } catch (e) {
+      if (e.message !== lastErr) { lastErr = e.message; console.warn('ccBot error:', e.message); }
+    }
+  };
+
+  const closeAch = () => { for (const n of [...Game.Notes]) if (/achievement/i.test(n.title)) Game.CloseNote(n.id); };
+  const popShimmers = () => { for (const s of Game.shimmers) if (s.type !== 'golden' || !s.wrath) s.pop(); };
+
+  const syncControls = () => {
+    ctrl.querySelectorAll('[data-speed]').forEach(b => b.classList.toggle('on', +b.dataset.speed === SPEED));
+    ctrl.querySelectorAll('[data-clicks]').forEach(b => b.classList.toggle('on', +b.dataset.clicks === CLICK_RATE));
+    ctrl.querySelectorAll('[data-toggle]').forEach(b => b.classList.toggle('on', (b.dataset.v === '1') === isOn(b.dataset.toggle)));
+  };
+  const setSpeed = s => { SPEED = s; syncControls(); pick(); };
+  const setClicks = n => {
+    CLICK_RATE = n;
+    clearInterval(clickTimer);
+    clickTimer = n ? setInterval(() => Game.ClickCookie(), 1000 / n) : null;
+    syncControls(); pick();
+  };
+  // each toggle: [is it on?, switch it]
+  const toggles = {
+    golden: [() => !!goldenTimer, on => { clearInterval(goldenTimer); goldenTimer = on ? setInterval(popShimmers, 300) : null; }],
+    autobuy: [() => autobuy, on => { autobuy = on; }],
+    ads: [() => showAds, on => { showAds = on; document.documentElement.classList.toggle('ccbot-noads', !on); }],
+    ticker: [() => showTicker, on => { showTicker = on; document.documentElement.classList.toggle('ccbot-noticker', !on); }],
+  };
+  const isOn = k => toggles[k][0]();
+  const setToggle = (k, on) => { toggles[k][1](on); syncControls(); pick(); };
+  ctrl.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (b?.dataset.speed) setSpeed(+b.dataset.speed);
+    if (b?.dataset.clicks) setClicks(+b.dataset.clicks);
+    if (b?.dataset.toggle) setToggle(b.dataset.toggle, b.dataset.v === '1');
+  });
+
+  const timers = [
+    setInterval(() => { for (let i = 1; i < SPEED; i++) Game.Logic(); }, 1000 / Game.fps),
+    setInterval(pick, 500),
+    setInterval(closeAch, 1000),
+  ];
+  const stop = () => {
+    timers.forEach(clearInterval); clearInterval(clickTimer); clearInterval(goldenTimer);
+    panel.remove(); css.remove();
+    document.documentElement.classList.remove('ccbot-noads', 'ccbot-noticker');
+    delete window.ccBot;
+  };
+  panel.querySelector('.cb-stop').addEventListener('click', stop);
+  window.ccBot = {
+    version: VERSION, get speed() { return SPEED; }, get clicks() { return CLICK_RATE; }, isOn,
+    setSpeed, setClicks, setToggle, candidates, upcoming, stop,
+  };
+  toggles.golden[1](true); toggles.ads[1](false); toggles.ticker[1](false);
+  syncControls();
+  pick();
+})();
+</script>
+<script>
+  document.getElementById('bm').href = 'javascript:' + encodeURIComponent(document.getElementById('ccbot').textContent);
+</script>
