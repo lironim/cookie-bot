@@ -18,14 +18,15 @@ void (() => {
   if (window.ccBot) { window.ccBot.stop(); return; } // a second click stops the bot
   if (!window.Game || !Game.ready) { alert('Cookie bot: wait for the game to finish loading, then click again.'); return; }
 
-  const VERSION = 14; // bump on every script change
+  const VERSION = 15; // bump on every script change
   const SPEEDS = [1, 2, 5, 10, 25, 50, 100];
   const CLICK_RATES = [5, 10, 15, 20, 30, 40, 50]; // the game drops clicks under 20 ms apart; 50/s measured 41.6
   const CHEAP = 0.01; // everything priced under this share of the bank gets bought, whatever its rank
   let SPEED = 1; // game runs SPEED x: SPEED-1 extra Game.Logic() ticks per frame; set from the panel
   let CLICK_RATE = 0; // autoclicker clicks per second, 0 = off; set from the panel
   let clickTimer = null, goldenTimer = null;
-  let autobuy = true, showAds = false, showTicker = false;
+  let autobuy = true, showAds = false, showTicker = false, popWrath = true;
+  const WRINKLER_TICKS = 4 * 3600 * Game.fps; // pop wrinklers every 4 game-hours; all ten take about one to attach
   const SHOW = 5;
   const GRANDMA_UNLOCK = Game.SpecialGrandmaUnlock || 15;
 
@@ -82,7 +83,8 @@ void (() => {
       out.push(c);
     }
     for (const u of Game.UpgradesInStore) {
-      if (u.bought || u.pool === 'toggle' || u.pool === 'tech') continue;
+      // tech (research) is bought too since v15: buy(true) skips the game's prompt, so this starts the Grandmapocalypse unasked
+      if (u.bought || u.pool === 'toggle') continue;
       const price = u.getPrice();
       const gain = withUpgrades([u]);
       out.push({ kind: 'upgrade', name: u.dname || u.name, icon: u.icon, price, gain, buy: () => { u.buy(true); return () => !!u.bought; }, ...score(price, gain) });
@@ -167,6 +169,7 @@ void (() => {
       <div class="cb-line"><span class="cb-ctrl-label">Autobuy</span>${onOff('autobuy', 'Buy the #1 pick when affordable')}
         <span class="cb-ctrl-label cb-tlabel">Ads</span>${onOff('ads', 'Show the ad slots')}
         <span class="cb-ctrl-label cb-tlabel">Top line</span>${onOff('ticker', 'Show the news ticker')}</div>
+      <div class="cb-line"><span class="cb-ctrl-label">Wrath</span>${onOff('wrath', 'Pop wrath cookies too; needs the golden cookie toggle on')}</div>
     </div>
     <div class="cb-body"></div>`;
   document.body.appendChild(panel);
@@ -205,7 +208,7 @@ void (() => {
     let n = 0;
     for (let again = true; again && n < 500;) {
       again = false;
-      for (const u of Game.UpgradesInStore) if (!u.bought && u.pool !== 'toggle' && u.pool !== 'tech' && u.getPrice() < CHEAP * Game.cookies) { u.buy(true); if (u.bought) { n++; again = true; } }
+      for (const u of Game.UpgradesInStore) if (!u.bought && u.pool !== 'toggle' && u.getPrice() < CHEAP * Game.cookies) { u.buy(true); if (u.bought) { n++; again = true; } }
       for (const o of Game.ObjectsById) if (!o.locked && o.price < CHEAP * Game.cookies) { const had = o.amount; o.buy(1); if (o.amount > had) { n++; again = true; } }
     }
     return n;
@@ -233,7 +236,13 @@ void (() => {
   };
 
   const closeAch = () => { for (const n of [...Game.Notes]) if (/achievement/i.test(n.title)) Game.CloseNote(n.id); };
-  const popShimmers = () => { for (const s of Game.shimmers) if (s.type !== 'golden' || !s.wrath) s.pop(); };
+  const popShimmers = () => { for (const s of Game.shimmers) if (s.type !== 'golden' || !s.wrath || popWrath) s.pop(); };
+  // Wrinklers pay only when popped. The payout goes through Game.Earn, so bank and lifetime rise together.
+  let popAt = Game.T + WRINKLER_TICKS;
+  const popWrinklers = () => {
+    if (Game.T < popAt && popAt - Game.T <= WRINKLER_TICKS) return; // the second test catches Game.T restarting
+    Game.CollectWrinklers(); popAt = Game.T + WRINKLER_TICKS;
+  };
 
   const syncControls = () => {
     ctrl.querySelectorAll('[data-speed]').forEach(b => b.classList.toggle('on', +b.dataset.speed === SPEED));
@@ -250,6 +259,7 @@ void (() => {
   // each toggle: [is it on?, switch it]
   const toggles = {
     golden: [() => !!goldenTimer, on => { clearInterval(goldenTimer); goldenTimer = on ? setInterval(popShimmers, 300) : null; }],
+    wrath: [() => popWrath, on => { popWrath = on; }],
     autobuy: [() => autobuy, on => { autobuy = on; }],
     ads: [() => showAds, on => { showAds = on; document.documentElement.classList.toggle('ccbot-noads', !on); }],
     ticker: [() => showTicker, on => { showTicker = on; document.documentElement.classList.toggle('ccbot-noticker', !on); }],
@@ -267,6 +277,7 @@ void (() => {
     setInterval(() => { for (let i = 1; i < SPEED; i++) Game.Logic(); }, 1000 / Game.fps),
     setInterval(pick, 500),
     setInterval(closeAch, 1000),
+    setInterval(popWrinklers, 1000),
   ];
   const stop = () => {
     timers.forEach(clearInterval); clearInterval(clickTimer); clearInterval(goldenTimer);
