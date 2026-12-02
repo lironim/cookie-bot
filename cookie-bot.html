@@ -18,7 +18,7 @@ void (() => {
   if (window.ccBot) { window.ccBot.stop(); return; } // a second click stops the bot
   if (!window.Game || !Game.ready) { alert('Cookie bot: wait for the game to finish loading, then click again.'); return; }
 
-  const VERSION = 18; // bump on every script change
+  const VERSION = 21; // bump on every script change
   const FASTEST = 1e6; // "Fastest": no fixed speed, as many extra ticks as FRAME_BUDGET allows (about 700x on a 15,000-building save)
   const SPEEDS = [1, 10, 25, 50, 100, 200, 500, FASTEST];
   const FRAME_BUDGET = 16; // ms of extra ticks per 33 ms frame; past it the tab would fall behind and the game would add catch-up ticks
@@ -162,6 +162,7 @@ void (() => {
     if (Game.OnAscend) {
       const n = buyHeavenly();
       fillSlots(); // after buying, so a slot bought this time is filled too
+      Game.ClosePrompt(); // buying a slot opens the game's picker, which would outlive the reincarnation
       window.ccBotLast = { name: `ascension to prestige ${Beautify(Game.prestige)}, ${n} heavenly upgrade${n === 1 ? '' : 's'}`, t: Date.now() };
       console.log('ccBot: ascended, prestige', Game.prestige, 'heavenly upgrades bought', n, 'chips left', Game.heavenlyChips);
       Game.Reincarnate(1);
@@ -170,6 +171,7 @@ void (() => {
 
   // Chores: an ascension resets the dragon, Santa and the season.
   let auraDue = false;
+  const RADIANT = 15, GUTS = 21; // aura ids: all production x2; two more wrinklers that eat and pay 20% more
   const dragonReady = () => {
     const L = Game.dragonLevel, last = Game.dragonLevels.length - 1;
     if (L >= last || !Game.dragonLevels[L].cost()) return false;
@@ -194,19 +196,34 @@ void (() => {
     if (top) top.sacrifice(1); // the game's own price for a switch
     Game[key] = a; Game.recalculateGains = 1;
   };
+  // Season rotation, soonest payoff first: [season, ready, done]. Hearts are bought outright (the last unlocks at
+  // 1/20 of its price), Santa and the reindeer drops take a few game-hours, Halloween cookies drop from popped
+  // wrinklers, eggs are luck (the rare ones too slow to wait for). With all done it's Christmas again, for the reindeer.
+  const owned = names => names.every(n => Game.Has(n));
+  const SEASONS = [
+    ['valentines', () => Game.cookiesEarned >= Game.Upgrades['Prism heart biscuits'].basePrice / 20, () => owned(Game.heartDrops)],
+    ['christmas', () => true, () => Game.santaLevel >= 14 && owned(Game.santaDrops) && owned(Game.reindeerDrops)],
+    ['halloween', () => Game.elderWrath > 0, () => owned(Game.halloweenDrops)],
+    ['easter', () => true, () => owned(Game.eggDrops)],
+  ];
+  const wantedSeason = () => (SEASONS.find(([, ready, done]) => ready() && !done()) || SEASONS[1])[0];
   const doChores = () => {
     if (!chores || ascending()) return;
-    let menu = false; // both level-ups open the game's dragon/Santa popup
+    const tab = Game.specialTab; // '' while the game's dragon/Santa popup is closed
+    let menu = false; // both level-ups open that popup, with no tab selected if it was closed
     if (Game.Has('A crumbly egg')) for (let i = 0; i < 30 && dragonReady(); i++) { Game.UpgradeDragon(); auraDue = menu = true; }
     if (auraDue && !Game.shimmers.length) { // Dragon's Fortune pays per golden cookie on screen, so measure with none
-      setAura('dragonAura', bestAura('dragonAura', Game.dragonAura2));
-      if (Game.dragonLevel >= 27) setAura('dragonAura2', bestAura('dragonAura2', Game.dragonAura));
+      // x2 once known, the measured best before that. The second slot is Dragon Guts by rule:
+      // wrinkler income isn't in CpS, so the measurement scores it zero.
+      setAura('dragonAura', Game.dragonLevel >= RADIANT + 4 ? RADIANT : bestAura('dragonAura', Game.dragonAura2));
+      if (Game.dragonLevel >= 27) setAura('dragonAura2', GUTS);
       auraDue = false;
     }
-    const festive = Game.Upgrades['Festive biscuit'];
-    if (Game.Has('Season switcher') && Game.season !== 'christmas' && festive.unlocked && festive.getPrice() < CHEAP * Game.cookies) festive.buy();
+    const want = wantedSeason(), biscuit = Game.seasons[want].triggerUpgrade;
+    if (Game.Has('Season switcher') && Game.season !== want && biscuit.unlocked && biscuit.getPrice() < CHEAP * Game.cookies) biscuit.buy();
     if (Game.Has('A festive hat')) for (let lv = -1; Game.santaLevel < 14 && Game.santaLevel !== lv;) { lv = Game.santaLevel; Game.UpgradeSanta(); if (Game.santaLevel !== lv) menu = true; }
-    if (menu) Game.ToggleSpecialMenu(0);
+    // ToggleSpecialMenu(0) only closes a popup that has a tab; one opened by hand stays, redrawn at the new level
+    if (menu && !tab) { const p = document.getElementById('specialPopup'); p.className = 'framed prompt offScreen'; p.innerHTML = ''; }
   };
 
   const css = document.createElement('style');
@@ -277,7 +294,7 @@ void (() => {
         <span class="cb-ctrl-label cb-tlabel">Ads</span>${onOff('ads', 'Show the ad slots')}
         <span class="cb-ctrl-label cb-tlabel">Top line</span>${onOff('ticker', 'Show the news ticker')}</div>
       <div class="cb-line"><span class="cb-ctrl-label">Wrath</span>${onOff('wrath', 'Pop wrath cookies too; needs the golden cookie toggle on')}
-        <span class="cb-ctrl-label cb-tlabel">Chores</span>${onOff('chores', 'Train the dragon and pick its auras, level Santa, keep Christmas on')}
+        <span class="cb-ctrl-label cb-tlabel">Chores</span>${onOff('chores', 'Train the dragon and pick its auras, level Santa, rotate the seasons and end on Christmas')}
         <span class="cb-ctrl-label cb-tlabel">Ascend</span>${onOff('ascend', 'Ascend at the wiki table\'s prestige levels, buy its heavenly upgrades, reincarnate')}</div>
     </div>
     <div class="cb-body"></div>`;
