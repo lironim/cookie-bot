@@ -18,8 +18,12 @@ void (() => {
   if (window.ccBot) { window.ccBot.stop(); return; } // a second click stops the bot
   if (!window.Game || !Game.ready) { alert('Cookie bot: wait for the game to finish loading, then click again.'); return; }
 
-  const VERSION = 16; // bump on every script change
-  const SPEEDS = [1, 2, 5, 10, 25, 50, 100];
+  const VERSION = 17; // bump on every script change
+  const FASTEST = 1e6; // "Fastest": no fixed speed, as many extra ticks as FRAME_BUDGET allows (about 700x on a 15,000-building save)
+  const SPEEDS = [1, 10, 25, 50, 100, 200, 500, FASTEST];
+  const FRAME_BUDGET = 16; // ms of extra ticks per 33 ms frame; past it the tab would fall behind and the game would add catch-up ticks
+  const POP_EVERY = 150; // extra ticks between shimmer pops inside a frame (5 game-seconds; a golden cookie lives 13)
+  let speedNow = 1, lastT = Game.T, lastNow = performance.now(); // measured speed, shown on the panel
   const CLICK_RATES = [5, 10, 15, 20, 30, 40, 50]; // the game drops clicks under 20 ms apart; 50/s measured 41.6
   const CHEAP = 0.01; // everything priced under this share of the bank gets bought, whatever its rank
   let SPEED = 1; // game runs SPEED x: SPEED-1 extra Game.Logic() ticks per frame; set from the panel
@@ -30,8 +34,8 @@ void (() => {
   const SHOW = 5;
   const GRANDMA_UNLOCK = Game.SpecialGrandmaUnlock || 15;
 
-  // cookies per real second: production runs SPEED x, clicks run in real time
-  const rate = () => SPEED * Game.cookiesPs + CLICK_RATE * Game.mouseCps();
+  // cookies per real second: production runs SPEED x (the measured speed on Fastest), clicks run in real time
+  const rate = () => (SPEED === FASTEST ? Math.max(speedNow, 1) : SPEED) * Game.cookiesPs + CLICK_RATE * Game.mouseCps();
   const gainOf = (apply, revert) => {
     const before = rate();
     apply(); Game.CalculateGains();
@@ -161,7 +165,7 @@ void (() => {
       <button class="cb-stop" title="Stop the bot">Stop</button></div>
     <div class="cb-ctrl">
       <div class="cb-line"><span class="cb-ctrl-label">Speed</span>
-        <div class="cb-seg">${SPEEDS.map(s => `<button data-speed="${s}">${s}×</button>`).join('')}</div></div>
+        <div class="cb-seg">${SPEEDS.map(s => `<button data-speed="${s}">${s === FASTEST ? 'Fastest' : s + '×'}</button>`).join('')}</div></div>
       <div class="cb-line"><span class="cb-ctrl-label">Clicks/s</span>
         <div class="cb-seg">${[0, ...CLICK_RATES].map(r => `<button data-clicks="${r}">${r || 'Off'}</button>`).join('')}</div>
         <span class="cb-gold" title="Pop golden cookies and reindeer" style="${writeIcon([10, 14])}"></span>
@@ -221,24 +225,34 @@ void (() => {
     }).join('');
     const last = window.ccBotLast;
     const foot = last ? `Last bought: <b>${last.name}</b>, ${fmtTime((Date.now() - last.t) / 1000)} ago` : 'Nothing bought yet';
-    rateEl.textContent = Beautify(rate(), 1) + '/s';
+    rateEl.textContent = Beautify(rate(), 1) + '/s' + (SPEED > 1 ? ' · ' + Math.round(speedNow) + '×' : '');
     body.innerHTML = `<div class="cb-label">Next up · ranked by wait + payback${autobuy ? '' : ' · autobuy off'}</div>${rows}<div class="cb-foot">${foot}</div>`;
   };
 
   let lastErr = null;
   const rank = () => candidates().filter(c => isFinite(c.score)).sort((a, b) => a.score - b.score);
   // Buy everything priced under CHEAP of the bank, repeating until nothing is (each building buy raises its price 15%).
+  // Buildings go 100, 10 or 1 at a time, the biggest batch whose total is still under CHEAP: one at a time took
+  // many seconds to spend the opening rush of a late run. Returns the number of items bought.
   const buyCheap = () => {
     let n = 0;
-    for (let again = true; again && n < 500;) {
+    for (let again = true, pass = 0; again && pass < 50; pass++) {
       again = false;
       for (const u of Game.UpgradesInStore) if (!u.bought && u.pool !== 'toggle' && u.getPrice() < CHEAP * Game.cookies) { u.buy(true); if (u.bought) { n++; again = true; } }
-      for (const o of Game.ObjectsById) if (!o.locked && o.price < CHEAP * Game.cookies) { const had = o.amount; o.buy(1); if (o.amount > had) { n++; again = true; } }
+      for (const o of Game.ObjectsById) {
+        if (o.locked) continue;
+        const batch = [100, 10, 1].find(k => o.getSumPrice(k) < CHEAP * Game.cookies);
+        if (!batch) continue;
+        const had = o.amount; o.buy(batch);
+        if (o.amount > had) { n += o.amount - had; again = true; }
+      }
     }
     return n;
   };
   const pick = () => {
     try {
+      const now = performance.now(); // Game.T counts every tick, the game's own and the extra ones
+      speedNow = Math.max(0, (Game.T - lastT) / Game.fps / ((now - lastNow) / 1000)); lastT = Game.T; lastNow = now;
       let ranked = rank();
       if (autobuy) {
         const best = ranked[0];
@@ -298,7 +312,15 @@ void (() => {
   });
 
   const timers = [
-    setInterval(() => { for (let i = 1; i < SPEED; i++) Game.Logic(); }, 1000 / Game.fps),
+    // Extra ticks. Every POP_EVERY of them, pop shimmers (the 300 ms timer alone misses them above 100x)
+    // and stop if the frame's time budget is spent, so a slow tab gets a lower speed and never a frozen one.
+    setInterval(() => {
+      const t0 = performance.now();
+      for (let i = 1; i < SPEED; i++) {
+        Game.Logic();
+        if (i % POP_EVERY === 0) { if (goldenTimer) popShimmers(); if (performance.now() - t0 > FRAME_BUDGET) break; }
+      }
+    }, 1000 / Game.fps),
     setInterval(pick, 500),
     setInterval(closeAch, 1000),
     setInterval(popWrinklers, 1000),
@@ -311,7 +333,7 @@ void (() => {
   };
   panel.querySelector('.cb-stop').addEventListener('click', stop);
   window.ccBot = {
-    version: VERSION, get speed() { return SPEED; }, get clicks() { return CLICK_RATE; }, isOn,
+    version: VERSION, get speed() { return SPEED; }, get actualSpeed() { return speedNow; }, get clicks() { return CLICK_RATE; }, isOn,
     setSpeed, setClicks, setToggle, candidates, upcoming, stop,
   };
   toggles.golden[1](true); toggles.ads[1](false); toggles.ticker[1](false);
