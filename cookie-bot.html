@@ -18,7 +18,7 @@ void (() => {
   if (window.ccBot) { window.ccBot.stop(); return; } // a second click stops the bot
   if (!window.Game || !Game.ready) { alert('Cookie bot: wait for the game to finish loading, then click again.'); return; }
 
-  const VERSION = 23; // bump on every script change
+  const VERSION = 24; // bump on every script change
   const FASTEST = 1e6; // "Fastest": no fixed speed, as many extra ticks as FRAME_BUDGET allows (about 700x on a 15,000-building save)
   const SPEEDS = [1, 10, 25, 50, 100, 200, 500, FASTEST];
   const FRAME_BUDGET = 16; // ms of extra ticks per 33 ms frame; past it the tab would fall behind and the game would add catch-up ticks
@@ -149,13 +149,15 @@ void (() => {
     }
     return n;
   };
-  // Permanent slots get the highest kittens owned, best in slot I. The filter is the game's own slot picker's.
+  // Permanent slots: the rare eggs first, if owned, since a run gets them back by luck alone; then the highest
+  // kittens, which a run rebuys within moments. The filter is the game's own slot picker's.
+  const SLOT_FIRST = ['Golden goose egg', 'Wrinklerspawn', 'Cookie egg'];
   const fillSlots = () => {
-    const kittens = Object.values(Game.Upgrades)
-      .filter(u => u.kitten && u.bought && u.unlocked && !u.noPerm && (u.pool === '' || u.pool === 'cookie'))
-      .sort((a, b) => b.basePrice - a.basePrice);
+    const ok = u => u.bought && u.unlocked && !u.noPerm && (u.pool === '' || u.pool === 'cookie');
+    const picks = SLOT_FIRST.map(n => Game.Upgrades[n]).filter(ok)
+      .concat(Object.values(Game.Upgrades).filter(u => u.kitten && ok(u)).sort((a, b) => b.basePrice - a.basePrice));
     ['I', 'II', 'III', 'IV', 'V'].forEach((r, i) => {
-      if (Game.Upgrades['Permanent upgrade slot ' + r].bought && kittens.length) Game.permanentUpgrades[i] = kittens.shift().id;
+      if (Game.Upgrades['Permanent upgrade slot ' + r].bought && picks.length) Game.permanentUpgrades[i] = picks.shift().id;
     });
   };
   const ascendTick = () => {
